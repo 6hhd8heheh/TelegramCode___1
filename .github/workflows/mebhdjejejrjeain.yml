@@ -1,0 +1,267 @@
+name: Debian MCP Quick Test
+
+on:
+workflow_dispatch:
+
+permissions:
+contents: read
+
+jobs:
+testing-vm:
+
+runs-on: ubuntu-latest  
+timeout-minutes: 90  
+
+steps:  
+  - name: Prepare host  
+    run: |  
+      set -e  
+      sudo apt-get update -qq  
+      sudo apt-get install -y -qq \  
+        qemu-system-x86 qemu-utils genisoimage \  
+        openssh-client netcat-openbsd  
+      ssh-keygen -q -t ed25519 -N "" -f /tmp/vm_key  
+      [ -e /dev/kvm ] && sudo chmod 666 /dev/kvm  
+
+  - name: Download Debian  
+    run: |  
+      set -e  
+      wget -q https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2  
+      qemu-img resize debian-12-genericcloud-amd64.qcow2 20G  
+
+  - name: Configure Debian  
+    run: |  
+      set -e  
+      PUBKEY=$(cat /tmp/vm_key.pub)  
+
+      cat > user-data <<EOF  
+      #cloud-config  
+      users:  
+        - name: admin  
+          groups: [sudo]  
+          sudo: ALL=(ALL) NOPASSWD:ALL  
+          shell: /bin/bash  
+          ssh_authorized_keys:  
+            - ${PUBKEY}  
+
+      packages:  
+        - openssh-server  
+        - python3  
+        - python3-venv  
+        - python3-pip  
+        - git  
+        - curl  
+        - wget  
+        - build-essential  
+        - cmake  
+        - ninja-build  
+        - autoconf  
+        - automake  
+        - libtool  
+        - pkg-config  
+        - htop  
+        - procps  
+        - net-tools  
+        - iproute2  
+        - dnsutils  
+        - unzip  
+        - zip  
+        - jq  
+        - rsync  
+        - sudo  
+
+      runcmd:  
+        - systemctl enable --now ssh  
+        - mkdir -p /opt/mcp /root/workspace  
+        - python3 -m venv /opt/mcp/venv  
+        - /opt/mcp/venv/bin/pip install --upgrade pip  
+        - /opt/mcp/venv/bin/pip install "mcp>=1.27,<2"  
+        - touch /tmp/cloud-init-done  
+      EOF  
+
+      echo "instance-id: debian-mcp" > meta-data  
+      echo "local-hostname: debian-mcp" >> meta-data  
+
+      genisoimage -output cloud-init.iso -volid cidata \  
+        -joliet -rock user-data meta-data  
+
+  - name: Launch VM  
+    run: |  
+      set -e  
+      RAM=$(free -m | awk '/Mem:/ {print $2}')  
+      VM_RAM=$((RAM - 1500))  
+      KVM=""  
+      if [ -e /dev/kvm ]; then KVM="-enable-kvm -cpu host"; fi  
+
+      qemu-system-x86_64 \  
+        -name debian-mcp \  
+        -m "${VM_RAM}M" \  
+        -smp 3 \  
+        $KVM \  
+        -drive file=debian-12-genericcloud-amd64.qcow2,format=qcow2 \  
+        -cdrom cloud-init.iso \  
+        -netdev user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22 \  
+        -device virtio-net,netdev=net0 \  
+        -display none \  
+        -daemonize  
+
+  - name: Wait for VM  
+    run: |  
+      for i in $(seq 1 120); do  
+        if ssh -i /tmp/vm_key -o StrictHostKeyChecking=no \  
+          -o ConnectTimeout=5 -p 2222 admin@127.0.0.1 \  
+          'test -f /tmp/cloud-init-done' 2>/dev/null; then  
+          exit 0  
+        fi  
+        sleep 5  
+      done  
+      echo "VM initialization failed"  
+      exit 1  
+
+  - name: Deploy MCP server  
+    run: |  
+      set -e  
+
+      MCP_TOKEN=$(openssl rand -hex 16)  
+      echo "MCP_TOKEN=$MCP_TOKEN" >> "$GITHUB_ENV"  
+
+      cat > /tmp/server.py <<'PY'  
+      import os  
+      import subprocess  
+      from pathlib import Path  
+      from urllib.parse import urlparse  
+      from mcp.server.fastmcp import FastMCP  
+
+      mcp = FastMCP(  
+          "Debian Root Testing VM",  
+          host="127.0.0.1",  
+          port=8000,  
+          streamable_http_path=f"/{os.environ['MCP_TOKEN']}/mcp",  
+          stateless_http=True,  
+          json_response=True,  
+      )  
+
+      ROOT = Path("/root/workspace").resolve()  
+
+      @mcp.tool()  
+      def run_command(command: str, timeout: int = 90) -> str:  
+          """Execute commands as root inside Debian."""  
+          timeout = max(1, min(timeout, 90))  
+          try:  
+              p = subprocess.run(  
+                  ["/bin/bash", "-lc", command],  
+                  cwd=ROOT, capture_output=True,  
+                  text=True, errors="replace", timeout=timeout  
+              )  
+              return (  
+                  f"Exit code: {p.returncode}\n"  
+                  f"STDOUT:\n{p.stdout}\n"  
+                  f"STDERR:\n{p.stderr}"  
+              )[:30000]  
+          except subprocess.TimeoutExpired:  
+              return "Command timed out"  
+          except Exception as e:  
+              return str(e)  
+
+      @mcp.tool()  
+      def system_info() -> str:  
+          """Inspect Debian system information."""  
+          p = subprocess.run(  
+              ["bash", "-lc",  
+               "id; uname -a; uptime; free -h; df -h; nproc; lsblk"],  
+              capture_output=True, text=True, timeout=15  
+          )  
+          return p.stdout  
+
+      @mcp.tool()  
+      def read_log(filename: str = "build.log") -> str:  
+          """Read workspace log files."""  
+          path = (ROOT / filename).resolve()  
+          if not path.is_relative_to(ROOT):  
+              return "Access denied"  
+          if not path.is_file():  
+              return "File not found"  
+          return path.read_text(errors="replace")[-30000:]  
+
+      @mcp.tool()  
+      def list_files() -> str:  
+          """List workspace files."""  
+          return "\n".join(p.name for p in ROOT.iterdir())  
+
+      @mcp.tool()  
+      def browse_url(url: str) -> str:  
+          """Fetch public HTTP or HTTPS webpages."""  
+          if urlparse(url).scheme not in ("http", "https"):  
+              return "Only HTTP and HTTPS allowed"  
+          try:  
+              p = subprocess.run(  
+                  ["curl", "-LsS", "--max-time", "20",  
+                   "--max-filesize", "1000000", url],  
+                  capture_output=True, text=True,  
+                  errors="replace", timeout=25  
+              )  
+              return (p.stdout or p.stderr)[:20000]  
+          except Exception as e:  
+              return str(e)  
+
+      if __name__ == "__main__":  
+          mcp.run(transport="streamable-http")  
+      PY  
+
+      scp -i /tmp/vm_key -o StrictHostKeyChecking=no -P 2222 \  
+        /tmp/server.py admin@127.0.0.1:/tmp/server.py  
+
+      printf 'MCP_TOKEN=%s\n' "$MCP_TOKEN" |  
+        ssh -i /tmp/vm_key -o StrictHostKeyChecking=no \  
+        -p 2222 admin@127.0.0.1 \  
+        'sudo install -m 600 /dev/stdin /etc/mcp.env'  
+
+      ssh -i /tmp/vm_key -o StrictHostKeyChecking=no \  
+        -p 2222 admin@127.0.0.1 <<'SSH'  
+      set -e  
+      sudo mv /tmp/server.py /opt/mcp/server.py  
+      sudo chown root:root /opt/mcp/server.py  
+
+      sudo tee /etc/systemd/system/mcp.service >/dev/null <<'EOF'  
+      [Unit]  
+      Description=Debian Root MCP Server  
+      After=network.target  
+
+      [Service]  
+      User=root  
+      WorkingDirectory=/root/workspace  
+      EnvironmentFile=/etc/mcp.env  
+      ExecStart=/opt/mcp/venv/bin/python /opt/mcp/server.py  
+      Restart=always  
+      RestartSec=5  
+
+      [Install]  
+      WantedBy=multi-user.target  
+      EOF  
+
+      sudo systemctl daemon-reload  
+      sudo systemctl enable --now mcp  
+      sleep 3  
+      sudo systemctl is-active mcp  
+      SSH  
+
+  - name: Tunnel until job ends  
+    run: |  
+      set -e  
+      vm() { ssh -i /tmp/vm_key -o StrictHostKeyChecking=no -p 2222 admin@127.0.0.1 "$@"; }  
+
+      vm 'set -e  
+        curl -fsSL -o /tmp/cf.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb  
+        sudo dpkg -i /tmp/cf.deb  
+        sudo systemd-run --unit=tunnel cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8000 --http-host-header 127.0.0.1:8000'  
+
+      URL=""  
+      for i in $(seq 1 30); do  
+        URL=$(vm "sudo journalctl -u tunnel" | grep -o 'https://[a-z0-9]*-[a-z0-9-]*\.trycloudflare\.com' | head -1 || true)  
+        [ -n "$URL" ] && break  
+        sleep 2  
+      done  
+      [ -n "$URL" ] || exit 1  
+
+      echo "MCP URL: $URL/$MCP_TOKEN/mcp"  
+      sleep infinity
